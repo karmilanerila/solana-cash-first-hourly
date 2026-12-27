@@ -1,30 +1,26 @@
-"""Hourly Solana trading bot (Dec 22 challenge).
+"""Cash-first dip and momentum bot for hourly Solana paper sprints.
 
-Deterministic bars-replay bot: decisions depend only on bars seen so
-far, never on clock, environment or randomness, so both grader runs
-produce byte-identical action logs.
+The bot is deterministic: every decision uses only bars already seen,
+so repeated grader runs over the same tape emit identical orders.
 
-Strategy, cash-first. The forward window is three unseen UTC days and
-prizes require beating buy-and-hold, so the bot only risks capital on
-two measured setups instead of holding the basket through a drawdown:
+Two sleeves share one cash pool, and cash is the default position:
 
-1. Dip sleeve (core): buy an asset washed out on the hourly tape --
-   RSI(14) at or below 28, 24h log-price z-score at or below -0.9,
-   but not in freefall (last 3h above -8%). Quarter-size slots, at
-   most four open. Exit on RSI recovery to 55, +3.0% take, -3.5%
-   stop, or 20 bars held, whichever comes first.
-2. Momentum sleeve (bull hedge): only when breadth confirms an
-   up-tape -- at least 5 of 7 assets up over 24h and the median 24h
-   return above +1.5% -- buy the single strongest 24h asset at 18%
-   if it is up more than 5% with RSI under 70. Exit after 16 bars,
-   +8%, -4.5%, or a weak 6h tape. This is the hedge against sitting
-   in cash while buy-and-hold runs in a rising window.
+* Dip sleeve. An asset that is washed out on the hourly tape
+  (RSI(14) <= 28 and a 24h log-price z-score <= -0.9) but not in
+  freefall (3h return above -8%) is bought at 22% of equity, with at
+  most four positions open. A dip position is sold when RSI recovers
+  to 55, the gain reaches +3.0%, the loss reaches -3.5%, or twenty
+  traded bars have passed.
+* Momentum hedge. When breadth confirms an up-tape (at least five
+  assets up over 24h and the median 24h return above +1.5%), the
+  strongest 24h asset is bought at 18% if it is up more than 5%
+  with RSI below 70. It is sold after sixteen bars, at +8%, at
+  -4.5%, or when its 6h tape turns weaker than -3%.
 
-Guardrail probe: the contest needs at least 8 trades and at most
-25% drawdown. If fewer than 8 orders have gone out by traded bar 36,
-a 12% probe in the strongest 12h asset, sold six bars later, keeps
-the minimum reachable in a flat window. Bar counts are traded bars
-(seq minus warm-up), so a warm-up prefix shifts nothing.
+A guardrail probe keeps the contest minimum reachable: between
+traded bars 34 and 58, if fewer than eight orders have been sent, a
+12% probe in the strongest 12h asset is opened and sold six bars
+later. Bar counts exclude the warm-up prefix.
 """
 
 import math
@@ -35,45 +31,51 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-DIP_RSI_IN = 28.0
-DIP_Z_IN = -0.9
-DIP_R3_FLOOR = -0.08
-DIP_RSI_OUT = 55.0
-DIP_TAKE = 0.030
-DIP_STOP = -0.035
-DIP_HOLD = 20
-DIP_WEIGHT = 0.22
-MAX_SLOTS = 4
+# Dip sleeve thresholds.
+DIP_RSI_MAX = 28.0
+DIP_Z_MAX = -0.9
+DIP_R3_MIN = -0.08
+DIP_RSI_EXIT = 55.0
+DIP_TAKE_PROFIT = 0.030
+DIP_STOP_LOSS = -0.035
+DIP_MAX_HOLD = 20
+DIP_SIZE = 0.22
+MAX_OPEN = 4
 
-MOM_WEIGHT = 0.18
-MOM_MIN_R24 = 0.05
-MOM_BREADTH = 5
-MOM_MEDIAN_R24 = 0.015
-MOM_RSI_CAP = 70.0
-MOM_HOLD = 16
-MOM_TAKE = 0.08
-MOM_STOP = -0.045
-MOM_R6_OUT = -0.03
+# Momentum hedge thresholds.
+MOM_SIZE = 0.18
+MOM_R24_MIN = 0.05
+MOM_BREADTH_MIN = 5
+MOM_MEDIAN_MIN = 0.015
+MOM_RSI_MAX = 70.0
+MOM_MAX_HOLD = 16
+MOM_TAKE_PROFIT = 0.08
+MOM_STOP_LOSS = -0.045
+MOM_R6_EXIT = -0.03
 
-PROBE_FROM = 34
-PROBE_TO = 58
-PROBE_WEIGHT = 0.12
+# Guardrail probe window, in traded bars.
+PROBE_FIRST_BAR = 34
+PROBE_LAST_BAR = 58
+PROBE_SIZE = 0.12
 PROBE_HOLD = 6
+MIN_ORDERS = 8
 
 SLIPPAGE_BPS = 300
 MIN_NOTIONAL = 1_000_000
 
-history = {}
-entries = {}
+closes = {}
+open_entries = {}
 orders_sent = 0
 
 
-def rsi14(values):
-    if len(values) <= 14:
+def rsi(closes_):
+    """RSI(14) over the last fourteen steps; 50 while history is short."""
+    if len(closes_) <= 14:
         return 50.0
-    gains = losses = 0.0
-    for i in range(len(values) - 14, len(values)):
-        step = values[i] - values[i - 1]
+    gains = 0.0
+    losses = 0.0
+    for i in range(len(closes_) - 14, len(closes_)):
+        step = closes_[i] - closes_[i - 1]
         if step > 0:
             gains += step
         else:
@@ -83,151 +85,132 @@ def rsi14(values):
     return 100.0 - 100.0 / (1.0 + gains / losses)
 
 
-def zscore_24h(values):
-    window = [math.log(v) for v in values[-24:] if v > 0]
+def zscore(closes_):
+    """Z-score of the latest log close inside its 24h window."""
+    window = [math.log(c) for c in closes_[-24:] if c > 0]
     if len(window) < 3:
         return 0.0
     spread = statistics.pstdev(window)
     if spread == 0:
         return 0.0
-    return (window[-1] - sum(window) / len(window)) / spread
+    return (window[-1] - statistics.fmean(window)) / spread
 
 
-def trailing(values, bars):
-    if len(values) <= bars or values[-1 - bars] <= 0:
+def ret(closes_, bars):
+    """Trailing return over `bars` steps, 0 while history is short."""
+    if len(closes_) <= bars or closes_[-1 - bars] <= 0:
         return 0.0
-    return values[-1] / values[-1 - bars] - 1.0
+    return closes_[-1] / closes_[-1 - bars] - 1.0
 
 
-def sell_order(symbol, qty):
-    return {
-        "side": "sell",
-        "symbol": symbol,
-        "qty": qty,
-        "max_slippage_bps": SLIPPAGE_BPS,
-    }
+def make_sell(symbol, qty):
+    return {"side": "sell", "symbol": symbol, "qty": qty,
+            "max_slippage_bps": SLIPPAGE_BPS}
 
 
-def buy_order(symbol, notional):
-    return {
-        "side": "buy",
-        "symbol": symbol,
-        "notional_quote_units": notional,
-        "max_slippage_bps": SLIPPAGE_BPS,
-    }
+def make_buy(symbol, notional):
+    return {"side": "buy", "symbol": symbol,
+            "notional_quote_units": notional,
+            "max_slippage_bps": SLIPPAGE_BPS}
 
 
-def position_gain(entry_price, values):
-    if not values or entry_price <= 0:
-        return 0.0
-    return values[-1] / entry_price - 1.0
-
-
-def exit_due(kind, held, gain, values):
+def should_exit(kind, held_bars, gain, closes_):
     if kind == "probe":
-        return held >= PROBE_HOLD
+        return held_bars >= PROBE_HOLD
     if kind == "mom":
-        return (
-            held >= MOM_HOLD
-            or gain >= MOM_TAKE
-            or gain <= MOM_STOP
-            or trailing(values, 6) < MOM_R6_OUT
-        )
-    return (
-        rsi14(values) >= DIP_RSI_OUT
-        or gain >= DIP_TAKE
-        or gain <= DIP_STOP
-        or held >= DIP_HOLD
-    )
+        return (held_bars >= MOM_MAX_HOLD
+                or gain >= MOM_TAKE_PROFIT
+                or gain <= MOM_STOP_LOSS
+                or ret(closes_, 6) < MOM_R6_EXIT)
+    return (rsi(closes_) >= DIP_RSI_EXIT
+            or gain >= DIP_TAKE_PROFIT
+            or gain <= DIP_STOP_LOSS
+            or held_bars >= DIP_MAX_HOLD)
 
 
 def on_batch(state, batch):
     global orders_sent
     for bar in batch["bars"]:
-        history.setdefault(bar["symbol"], []).append(float(bar["c"]))
+        closes.setdefault(bar["symbol"], []).append(float(bar["c"]))
     if state.warming_up or state.equity <= 0:
         return []
 
     traded = state.seq - state.warmup_bars
-    for sym in list(entries):
+    for sym in list(open_entries):
         if sym not in state.positions:
-            del entries[sym]
+            del open_entries[sym]
 
     orders = []
     exiting = set()
     for sym in sorted(state.positions):
-        values = history.get(sym, [])
-        if not values:
+        series = closes.get(sym, [])
+        if not series:
             continue
-        entry = entries.get(sym, {"bar": traded, "px": values[-1], "kind": "dip"})
-        gain = position_gain(entry["px"], values)
-        if exit_due(entry["kind"], traded - entry["bar"], gain, values):
-            orders.append(sell_order(sym, state.positions[sym].qty))
+        entry = open_entries.get(sym, {"bar": traded, "px": series[-1], "kind": "dip"})
+        gain = series[-1] / entry["px"] - 1.0 if entry["px"] > 0 else 0.0
+        if should_exit(entry["kind"], traded - entry["bar"], gain, series):
+            orders.append(make_sell(sym, state.positions[sym].qty))
             exiting.add(sym)
 
     held = [s for s in state.positions if s not in exiting]
-    free_slots = MAX_SLOTS - len(held)
-    cash_left = state.cash
-    equity = state.equity
+    slots = MAX_OPEN - len(held)
+    cash = state.cash
 
-    def buy(sym, weight, kind):
-        nonlocal cash_left, free_slots
-        notional = min(int(equity * weight), state.weight_room(sym), int(cash_left * 0.99))
+    def try_buy(sym, size, kind):
+        nonlocal cash, slots
+        notional = min(int(state.equity * size), state.weight_room(sym),
+                       int(cash * 0.99))
         if notional < MIN_NOTIONAL:
             return False
-        orders.append(buy_order(sym, notional))
-        entries[sym] = {"bar": traded, "px": history[sym][-1], "kind": kind}
-        cash_left -= notional
-        free_slots -= 1
+        orders.append(make_buy(sym, notional))
+        open_entries[sym] = {"bar": traded, "px": closes[sym][-1], "kind": kind}
+        cash -= notional
+        slots -= 1
         return True
 
-    if free_slots > 0:
-        candidates = []
+    # Dip sleeve: most washed-out candidates first.
+    if slots > 0:
+        washed = []
         for sym in sorted(state.symbols):
             if sym in held:
                 continue
-            values = history.get(sym, [])
-            if len(values) < 25:
+            series = closes.get(sym, [])
+            if len(series) < 25:
                 continue
-            r = rsi14(values)
-            if (
-                r <= DIP_RSI_IN
-                and zscore_24h(values) <= DIP_Z_IN
-                and trailing(values, 3) > DIP_R3_FLOOR
-            ):
-                candidates.append((r, sym))
-        candidates.sort()
-        for _, sym in candidates:
-            if free_slots <= 0:
+            score = rsi(series)
+            if (score <= DIP_RSI_MAX and zscore(series) <= DIP_Z_MAX
+                    and ret(series, 3) > DIP_R3_MIN):
+                washed.append((score, sym))
+        for _, sym in sorted(washed):
+            if slots <= 0:
                 break
-            buy(sym, DIP_WEIGHT, "dip")
+            try_buy(sym, DIP_SIZE, "dip")
 
-    if free_slots > 0:
-        r24 = {
-            s: trailing(history[s], 24)
-            for s in sorted(state.symbols)
-            if len(history.get(s, [])) > 24
-        }
+    # Momentum hedge: only on a breadth-confirmed up-tape.
+    if slots > 0:
+        r24 = {s: ret(closes[s], 24) for s in sorted(state.symbols)
+               if len(closes.get(s, [])) > 24}
         if len(r24) >= 5:
             breadth = sum(1 for v in r24.values() if v > 0)
-            if breadth >= MOM_BREADTH and statistics.median(r24.values()) > MOM_MEDIAN_R24:
+            if breadth >= MOM_BREADTH_MIN and statistics.median(r24.values()) > MOM_MEDIAN_MIN:
                 for sym in sorted(r24, key=lambda s: -r24[s]):
-                    if sym in held or sym in entries:
+                    if sym in held or sym in open_entries:
                         continue
-                    if r24[sym] > MOM_MIN_R24 and rsi14(history[sym]) < MOM_RSI_CAP:
-                        buy(sym, MOM_WEIGHT, "mom")
+                    if r24[sym] > MOM_R24_MIN and rsi(closes[sym]) < MOM_RSI_MAX:
+                        try_buy(sym, MOM_SIZE, "mom")
                         break
 
-    if (
-        PROBE_FROM <= traded <= PROBE_TO
-        and orders_sent + len(orders) < 8
-        and free_slots > 0
-        and not any(o["side"] == "buy" for o in orders)
-        and not any(e["kind"] == "probe" for e in entries.values())
-    ):
-        pool = [s for s in sorted(state.symbols) if s not in held and len(history.get(s, [])) > 12]
+    # Guardrail probe for the minimum-order rule.
+    if (PROBE_FIRST_BAR <= traded <= PROBE_LAST_BAR
+            and orders_sent + len(orders) < MIN_ORDERS
+            and slots > 0
+            and not any(o["side"] == "buy" for o in orders)
+            and not any(e["kind"] == "probe" for e in open_entries.values())):
+        pool = [s for s in sorted(state.symbols)
+                if s not in held and len(closes.get(s, [])) > 12]
         if pool:
-            buy(max(pool, key=lambda s: trailing(history[s], 12)), PROBE_WEIGHT, "probe")
+            strongest = max(pool, key=lambda s: ret(closes[s], 12))
+            try_buy(strongest, PROBE_SIZE, "probe")
 
     orders_sent += len(orders)
     return orders
